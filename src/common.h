@@ -162,6 +162,26 @@ namespace shim {
 
     int isnan(double d);
 
+    // MC 1.26+ imports both of these as plain-C symbols from the "libc.so" namespace and the
+    // prebuilt bionic libc does not provide them, so they have to be shimmed (T1.7b).
+    // ldiv_t has an identical layout on Android and every supported host, so that one is a
+    // plain forward and the layout is asserted below the declaration.
+    struct ldiv_t {
+        long quot;
+        long rem;
+    };
+
+    ldiv_t ldiv(long numer, long denom);
+
+    // frexpl is not a plain forward on Apple arm64: Android delivers a 128-bit long double in
+    // q0 and expects the result back in q0, while macOS's long double is a plain double, so
+    // the quad must be moved through v0 by hand. See the definition in common.cpp.
+#if defined(__APPLE__) && defined(__aarch64__)
+    void frexpl(int* exptr);
+#else
+    long double frexpl(long double value, int* exptr);
+#endif
+
     void arc4random_buf(void* buf, size_t len);
 
     uint32_t arc4random();

@@ -23,6 +23,7 @@
 #include <cwctype>
 #include <csignal>
 #include <cstring>
+#include <stdlib.h>
 #ifdef __APPLE__
 #include <sys/fcntl.h>
 #endif
@@ -526,6 +527,75 @@ int shim::isnan(double d) {
 	return std::isnan(d);
 }
 
+// Android arm64 passes a 128-bit long double in q0 (and gets it back in q0), while macOS
+// arm64's long double is a plain double, so the quad has to be moved through v0 by hand.
+// The exponent pointer is the first integer argument (x0), which is why this is declared
+// with only that parameter on Apple arm64.
+#if defined(__APPLE__) && defined(__aarch64__)
+static inline unsigned __int128 load_quad_from_v0() {
+    unsigned long long lo, hi;
+    // Read the whole quad in one asm block so nothing can interleave and clobber v0.
+    __asm__ ("umov %0, v0.d[0]\n\tumov %1, v0.d[1]" : "=r"(lo), "=r"(hi));
+    return ((unsigned __int128)hi << 64) | lo;
+}
+
+static inline void store_quad_to_v0(unsigned __int128 bits) {
+    unsigned long long lo = (unsigned long long)bits;
+    unsigned long long hi = (unsigned long long)(bits >> 64);
+    __asm__ volatile ("ins v0.d[0], %0\n\tins v0.d[1], %1" :: "r"(lo), "r"(hi) : "v0");
+}
+
+static inline int quad_msb_index(unsigned __int128 v) {
+    if((unsigned long long)(v >> 64))
+        return 127 - __builtin_clzll((unsigned long long)(v >> 64));
+    if((unsigned long long)v)
+        return 63 - __builtin_clzll((unsigned long long)v);
+    return -1;
+}
+
+void shim::frexpl(int* exptr) {
+    // Must be the first thing we do: the caller gave us the quad in v0.
+    unsigned __int128 bits = load_quad_from_v0();
+    constexpr unsigned __int128 exp_mask = ((unsigned __int128)0x7fff) << 112;
+    constexpr unsigned __int128 mant_mask = (((unsigned __int128)1) << 112) - 1;
+    constexpr unsigned quad_bias = 16383;
+    unsigned __int128 exp_field = (bits & exp_mask) >> 112;
+    unsigned __int128 mant = bits & mant_mask;
+    int exponent;
+    if(exp_field == 0x7fff) {
+        // inf / nan: handed back unchanged, exponent left alone (as the host frexpl does)
+        return;
+    }
+    if(exp_field == 0 && mant == 0) {
+        *exptr = 0;
+        return;
+    }
+    if(exp_field == 0) {
+        // subnormal: normalize the significand so the result is in [0.5, 1)
+        exponent = quad_msb_index(mant) - 112 - (int)quad_bias + 2;
+    } else {
+        exponent = (int)exp_field - (int)quad_bias + 1;
+    }
+    unsigned __int128 result = (((unsigned __int128)1) << 127) & bits | (((unsigned __int128)0x3ffe) << 112) | mant;
+    *exptr = exponent;
+    store_quad_to_v0(result);
+}
+#else
+long double shim::frexpl(long double value, int* exptr) {
+    return ::frexpl(value, exptr);
+}
+#endif
+
+// ldiv_t layouts agree between Android and every supported host, so this is a plain forward.
+static_assert(sizeof(shim::ldiv_t) == sizeof(::ldiv_t), "shim::ldiv_t must match the host ldiv_t layout");
+static_assert(offsetof(shim::ldiv_t, quot) == offsetof(::ldiv_t, quot), "ldiv_t.quot offset mismatch");
+static_assert(offsetof(shim::ldiv_t, rem) == offsetof(::ldiv_t, rem), "ldiv_t.rem offset mismatch");
+
+shim::ldiv_t shim::ldiv(long numer, long denom) {
+    auto host = ::ldiv(numer, denom);
+    return shim::ldiv_t { host.quot, host.rem };
+}
+
 void shim::arc4random_buf(void* buf, size_t len) {
 #ifdef HAS_ARC4RANDOM_BUF
     ::arc4random_buf(buf, len);
@@ -580,6 +650,9 @@ void shim::add_stdlib_shimmed_symbols(std::vector<shim::shimmed_symbol> &list) {
         {"_Exit", _Exit},
 
         {"system", system},
+
+        // MC 1.26+ needs ldiv from the libc.so namespace (T1.7b)
+        {"ldiv", ldiv},
 
         {"getenv", getenv},
         {"putenv", WithErrnoUpdate(putenv)},
@@ -699,6 +772,8 @@ void shim::add_math_shimmed_symbols(std::vector<shim::shimmed_symbol> &list) {
         {"__divdi3", __divdi3},
 #endif
         {"ldexp", ARMHFREWRITE(((double(&)(double, int)) ::ldexp))},
+        // MC 1.26+ needs frexpl from the libc.so namespace (T1.7b)
+        {"frexpl", frexpl},
     });
 }
 
