@@ -447,8 +447,22 @@ ssize_t shim::__write_chk(int fd, const void* buf, size_t count, size_t buf_size
 }
 
 #ifdef __APPLE__
+// F_FULLFSYNC forces the disk controller to flush its volatile cache, which
+// stalls chunk/LevelDB writes by 10-50 ms per flush. Plain fsync gives the
+// kernel-visible durability macOS guarantees by default; strict power-loss
+// durability stays opt-in via MCPelauncher_FULL_FSYNC. Read once, not per call.
+static bool fullFsyncEnabled() {
+    static const bool enabled = [] {
+        const char* v = getenv("MCPelauncher_FULL_FSYNC");
+        return v != nullptr && *v != '\0' && ::strcmp(v, "0") != 0 && ::strcmp(v, "false") != 0 && ::strcmp(v, "off") != 0;
+    }();
+    return enabled;
+}
+
 int shim::fdatasync(int fildes) {
-    return ::fcntl(fildes, F_FULLFSYNC);
+    if (fullFsyncEnabled())
+        return ::fcntl(fildes, F_FULLFSYNC);
+    return ::fsync(fildes);
 }
 #endif
 #if defined(__APPLE__) || defined(__FreeBSD__)
