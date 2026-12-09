@@ -1,5 +1,6 @@
 #include <atomic>
 #include <cerrno>
+#include <cstring>
 #include <stdexcept>
 #include <thread>
 #include <limits.h>
@@ -87,6 +88,52 @@ bionic::pthread_cleanup_holder::~pthread_cleanup_holder() {
         handle_runtime_error("Failed to init mutex by other thread");
     }
     return (::pthread_mutex_t*)payload;
+}
+
+// T1.5a: convert a bionic static initializer into a host mutex that is
+// stored inside the bionic struct.
+//
+// The kind of a statically initialized mutex is encoded in the upper bits of
+// the first word of the bionic struct (0x4000 - recursive, 0x8000 -
+// errorcheck).  The host uses that word as the futex lock word of the mutex,
+// so the encoding has to be replaced by a real host mutex before the mutex
+// can be used.  The conversion happens exactly once, concurrent users of the
+// same mutex are synchronized through the first word itself.
+::pthread_mutex_t *shim::bionic::mutex_convert_static_initializer(shim::bionic::pthread_mutex_t *mutex, int32_t kind) {
+    auto *kind_word = mutex_kind_word(mutex);
+    int32_t expected = kind;
+    if (!kind_word->compare_exchange_strong(expected, mutex_converting_kind,
+            std::memory_order_acq_rel, std::memory_order_acquire)) {
+        // Somebody else is converting the mutex (or is done already), wait
+        // for the conversion to finish.
+        while (kind_word->load(std::memory_order_acquire) == mutex_converting_kind) {
+            std::this_thread::yield();
+        }
+        return (::pthread_mutex_t *)mutex;
+    }
+
+    // The conversion is ours.  Build a matching host mutex in a temporary and
+    // copy it over - that way the layout of the host mutex stays private.
+    ::pthread_mutex_t tmp {};
+    ::pthread_mutexattr_t attr;
+    ::pthread_mutexattr_init(&attr);
+    int type = PTHREAD_MUTEX_NORMAL;
+    if (kind == bionic::mutex_recursive_kind)
+        type = PTHREAD_MUTEX_RECURSIVE;
+    else if (kind == bionic::mutex_errorcheck_kind)
+        type = PTHREAD_MUTEX_ERRORCHECK;
+    ::pthread_mutexattr_settype(&attr, type);
+    int ret = ::pthread_mutex_init(&tmp, &attr);
+    ::pthread_mutexattr_destroy(&attr);
+    if (ret != 0)
+        handle_runtime_error("Failed to init mutex");
+
+    // The first word is the conversion marker, it is released last so that
+    // other threads only see the mutex once it is fully initialized.
+    memcpy((char *)mutex + sizeof(int32_t), (const char *)&tmp + sizeof(int32_t),
+            sizeof(::pthread_mutex_t) - sizeof(int32_t));
+    kind_word->store(0, std::memory_order_release);
+    return (::pthread_mutex_t *)mutex;
 }
 
 ::pthread_cond_t *shim::bionic::cond_static_initializer(shim::bionic::atomic_uintptr_t *p, uintptr_t payload) {
@@ -333,6 +380,23 @@ int shim::pthread_setname_np(pthread_t thread, const char* name) {
 
 int shim::pthread_mutex_init(pthread_mutex_t *mutex, const pthread_mutexattr_t *attr) {
     host_mutexattr hattr (attr);
+    if constexpr (bionic::mutex_inplace_capable) {
+        if (bionic::mutex_inplace_aligned(mutex)) {
+            // T1.5a: the host mutex lives inside the bionic struct, no heap
+            // allocation and no indirection needed.
+            ::pthread_mutex_t *host_mutex = (::pthread_mutex_t *)mutex;
+            // Start from a clean slate, the struct may still hold a static
+            // initializer or the leftovers of a previous mutex.
+            memset(host_mutex, 0, sizeof(::pthread_mutex_t));
+            int ret = ::pthread_mutex_init(host_mutex, &hattr.attr);
+            if (ret != 0) {
+                return bionic::translate_errno_from_host(ret);
+            }
+            // The host wrote its lock word, publish it for the other threads.
+            bionic::mutex_kind_word(mutex)->store(0, std::memory_order_release);
+            return bionic::translate_errno_from_host(0);
+        }
+    }
     ::pthread_mutex_t *mutex_ptr = (::pthread_mutex_t *)malloc(sizeof(::pthread_mutex_t));
 
     int ret = ::pthread_mutex_init(mutex_ptr, &hattr.attr);
@@ -347,6 +411,15 @@ int shim::pthread_mutex_init(pthread_mutex_t *mutex, const pthread_mutexattr_t *
 }
 
 int shim::pthread_mutex_destroy(pthread_mutex_t *wrapper) {
+    if constexpr (bionic::mutex_inplace_capable) {
+        if (bionic::mutex_inplace_aligned(wrapper)) {
+            // A static initializer has to be converted before the mutex is
+            // destroyed, otherwise the host would see a bogus lock word.
+            ::pthread_mutex_t *host_mutex = bionic::to_host(wrapper);
+            int ret = ::pthread_mutex_destroy(host_mutex);
+            return bionic::translate_errno_from_host(ret);
+        }
+    }
     auto p = bionic::get_payload_pointer(wrapper);
     uintptr_t v = atomic_load(p);
     if (!bionic::is_mutex_initialized(v))
