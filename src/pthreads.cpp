@@ -513,6 +513,213 @@ int shim::pthread_once(pthread_once_t *control, void (*routine)()) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Signal mask support (T1.7a)
+//
+// The game talks to bionic: its sigset_t holds 1024 bits in unsigned long
+// words, signal N lives in bit (N - 1) and the signal numbers are the ones
+// from asm-generic/signal.h (the same ones Linux uses).  The host's sigset_t
+// has a different size (Darwin: 16 bytes / 32 signals) and Darwin also uses
+// different signal numbers, so the set is converted explicitly - casting the
+// bionic set to the host type would corrupt it.
+//
+// This only changes the signal *mask* of the calling thread.  Signal
+// dispositions (signal/sigaction) stay the deliberate no-op stubs of
+// common.cpp, so the stack corruption tracked by
+// https://github.com/minecraft-linux/libc-shim/issues/9 can not be
+// reintroduced through this path.
+// ---------------------------------------------------------------------------
+
+namespace shim {
+    namespace bionic {
+        constexpr size_t sigset_bits = 1024;
+        constexpr size_t sigset_word_bits = sizeof(unsigned long) * 8;
+        constexpr size_t sigset_words = sigset_bits / sigset_word_bits;
+        constexpr size_t sigset_size = sigset_words * sizeof(unsigned long);
+
+        static_assert(sizeof(unsigned long) == 4 || sizeof(unsigned long) == 8);
+        static_assert(sigset_size == 128, "bionic's sigset_t is expected to be 128 bytes");
+    }
+
+    namespace detail {
+
+        // Maps a bionic signal number to the host's signal number, 0 if the
+        // host has no equivalent.  The bionic numbers are the generic Linux
+        // ones, the host macros give the right value on every platform.
+        static int host_signal_number(int bionic_signo) {
+            switch (bionic_signo) {
+                case 1: return SIGHUP;
+                case 2: return SIGINT;
+                case 3: return SIGQUIT;
+                case 4: return SIGILL;
+                case 5: return SIGTRAP;
+                case 6: return SIGABRT;
+                case 7: return SIGBUS;
+                case 8: return SIGFPE;
+                case 9: return SIGKILL;
+                case 10: return SIGUSR1;
+                case 11: return SIGSEGV;
+                case 12: return SIGUSR2;
+                case 13: return SIGPIPE;
+                case 14: return SIGALRM;
+                case 15: return SIGTERM;
+#ifdef SIGSTKFLT
+                case 16: return SIGSTKFLT;
+#endif
+                case 17: return SIGCHLD;
+                case 18: return SIGCONT;
+                case 19: return SIGSTOP;
+                case 20: return SIGTSTP;
+                case 21: return SIGTTIN;
+                case 22: return SIGTTOU;
+                case 23: return SIGURG;
+                case 24: return SIGXCPU;
+                case 25: return SIGXFSZ;
+                case 26: return SIGVTALRM;
+                case 27: return SIGPROF;
+                case 28: return SIGWINCH;
+#ifdef SIGIO
+                case 29: return SIGIO;
+#endif
+#ifdef SIGPWR
+                case 30: return SIGPWR;
+#endif
+#ifdef SIGSYS
+                case 31: return SIGSYS;
+#endif
+                default:
+                    if (bionic_signo >= 32 && bionic_signo <= 64) {
+                        // The realtime signals are numbered from SIGRTMIN, which
+                        // is 32 on bionic but may be shifted on the host.
+#ifdef SIGRTMIN
+                        return SIGRTMIN + (bionic_signo - 32);
+#else
+                        return 0;
+#endif
+                    }
+                    return 0;
+            }
+        }
+
+        // Synchronous fault signals must never be blocked: doing so turns a
+        // crash into a hang.  They are dropped while converting, which also
+        // keeps an uninitialized set from the game from doing damage.
+        static bool is_blockable_signal(int host_signo) {
+            return host_signo != SIGILL && host_signo != SIGTRAP &&
+                   host_signo != SIGABRT && host_signo != SIGBUS &&
+                   host_signo != SIGFPE && host_signo != SIGSEGV
+#ifdef SIGSYS
+                   && host_signo != SIGSYS
+#endif
+                   ;
+        }
+
+        // bionic sigset -> host sigset
+        static void bionic_sigset_to_host(const void *bionic_set, ::sigset_t &host_set) {
+            ::sigemptyset(&host_set);
+            if (bionic_set == nullptr)
+                return;
+            const unsigned long *words = (const unsigned long *)bionic_set;
+            for (int signo = 1; signo <= 64; signo++) {
+                const unsigned long bit = 1ul << ((signo - 1) % bionic::sigset_word_bits);
+                if ((words[(signo - 1) / bionic::sigset_word_bits] & bit) == 0)
+                    continue;
+                int host_signo = host_signal_number(signo);
+                if (host_signo == 0 || !is_blockable_signal(host_signo))
+                    continue;
+                ::sigaddset(&host_set, host_signo);
+            }
+        }
+
+        // host sigset -> bionic sigset
+        static void host_sigset_to_bionic(const ::sigset_t &host_set, void *bionic_set) {
+            if (bionic_set == nullptr)
+                return;
+            memset(bionic_set, 0, bionic::sigset_size);
+            unsigned long *words = (unsigned long *)bionic_set;
+            for (int signo = 1; signo <= 64; signo++) {
+                int host_signo = host_signal_number(signo);
+                if (host_signo == 0)
+                    continue;
+                if (::sigismember(&host_set, host_signo) != 1)
+                    continue;
+                words[(signo - 1) / bionic::sigset_word_bits] |=
+                        1ul << ((signo - 1) % bionic::sigset_word_bits);
+            }
+        }
+
+    }
+}
+
+int shim::pthread_sigmask(int how, const void *set, void *oldset) {
+    if (how != SIG_BLOCK && how != SIG_UNBLOCK && how != SIG_SETMASK)
+        return EINVAL;
+
+    ::sigset_t host_set;
+    if (set == nullptr) {
+        // POSIX: a null set leaves the mask unchanged.
+        int ret = ::pthread_sigmask(SIG_BLOCK, nullptr, &host_set);
+        if (ret != 0)
+            return bionic::translate_errno_from_host(ret);
+    } else {
+        detail::bionic_sigset_to_host(set, host_set);
+    }
+
+    ::sigset_t host_oldset;
+    int ret = ::pthread_sigmask(how, &host_set, &host_oldset);
+    if (ret != 0)
+        return bionic::translate_errno_from_host(ret);
+
+    detail::host_sigset_to_bionic(host_oldset, oldset);
+    return 0;
+}
+
+int shim::sigprocmask(int how, const void *set, void *oldset) {
+    // glibc implements sigprocmask on top of pthread_sigmask, the conversion
+    // is identical.
+    return shim::pthread_sigmask(how, set, oldset);
+}
+
+int shim::sigemptyset(void *set) {
+    if (set == nullptr)
+        return EINVAL;
+    memset(set, 0, bionic::sigset_size);
+    return 0;
+}
+
+int shim::sigfillset(void *set) {
+    if (set == nullptr)
+        return EINVAL;
+    memset(set, 0xff, bionic::sigset_size);
+    return 0;
+}
+
+int shim::sigaddset(void *set, int signo) {
+    if (set == nullptr || signo < 1 || signo > (int)bionic::sigset_bits)
+        return EINVAL;
+    unsigned long *words = (unsigned long *)set;
+    words[(signo - 1) / bionic::sigset_word_bits] |=
+            1ul << ((signo - 1) % bionic::sigset_word_bits);
+    return 0;
+}
+
+int shim::sigdelset(void *set, int signo) {
+    if (set == nullptr || signo < 1 || signo > (int)bionic::sigset_bits)
+        return EINVAL;
+    unsigned long *words = (unsigned long *)set;
+    words[(signo - 1) / bionic::sigset_word_bits] &=
+            ~(1ul << ((signo - 1) % bionic::sigset_word_bits));
+    return 0;
+}
+
+int shim::sigismember(const void *set, int signo) {
+    if (set == nullptr || signo < 1 || signo > (int)bionic::sigset_bits)
+        return -1;
+    const unsigned long *words = (const unsigned long *)set;
+    const unsigned long bit = 1ul << ((signo - 1) % bionic::sigset_word_bits);
+    return (words[(signo - 1) / bionic::sigset_word_bits] & bit) ? 1 : 0;
+}
+
 pid_t shim::pthread_gettid_np(pthread_t thread) {
 #ifdef HAS_PTHERAD_GETTID_NP
     return ::pthread_gettid_np(thread);
@@ -596,6 +803,21 @@ void shim::add_pthread_shimmed_symbols(std::vector<shimmed_symbol> &list) {
         {"__pthread_cleanup_pop", pthread_cleanup_pop_impl},
 
         {"pthread_once", pthread_once},
-        {"pthread_gettid_np", pthread_gettid_np}
+        {"pthread_gettid_np", pthread_gettid_np},
+
+        // Signal mask handling.  These are registered here (and not in
+        // add_signal_shimmed_symbols) because the signal symbol table is
+        // filled first and the libc symbol table is a map that keeps the last
+        // registration - see MinecraftUtils::getLibCSymbols.  That way the
+        // no-op stubs of common.cpp are replaced without touching that file:
+        // the stubs leave the game's sigset_t uninitialized, which would turn
+        // pthread_sigmask into a no-op with a garbage mask.
+        {"pthread_sigmask", pthread_sigmask},
+        {"sigprocmask", sigprocmask},
+        {"sigemptyset", sigemptyset},
+        {"sigfillset", sigfillset},
+        {"sigaddset", sigaddset},
+        {"sigdelset", sigdelset},
+        {"sigismember", sigismember}
     });
 }

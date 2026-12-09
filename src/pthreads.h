@@ -275,6 +275,20 @@ namespace shim {
 
     int pthread_once(pthread_once_t *control, void (*routine)());
 
+    // Signal mask handling (T1.7a).
+    //
+    // The game uses bionic's sigset_t (1024 bits, signal N in bit N-1) while the
+    // host uses a different representation, so the set is converted explicitly.
+    // Only the mask of the calling thread is touched - signal dispositions stay
+    // the no-op stubs of common.cpp (see libc-shim issue #9).
+    int pthread_sigmask(int how, const void *set, void *oldset);
+    int sigprocmask(int how, const void *set, void *oldset);
+    int sigemptyset(void *set);
+    int sigfillset(void *set);
+    int sigaddset(void *set, int signo);
+    int sigdelset(void *set, int signo);
+    int sigismember(const void *set, int signo);
+
     pid_t pthread_gettid_np(pthread_t thread);
 
     void add_pthread_shimmed_symbols(std::vector<shimmed_symbol> &list);
