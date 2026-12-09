@@ -13,6 +13,11 @@
 #endif
 
 #ifdef __linux__
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
+#ifdef __linux__
 // glibc introduced pthread_gettid_np in 2.42
 #if defined(__GLIBC__) && !(__GLIBC__ < 2 || __GLIBC__ == 2 && __GLIBC_MINOR__ < 42)
 #define HAS_PTHERAD_GETTID_NP 1
@@ -20,6 +25,28 @@
 #endif
 
 using namespace shim;
+
+#ifdef __linux__
+namespace {
+    // Minimal futex wrappers - the kernel headers are not needed for the two
+    // operations used here.  The shared variants are used on purpose, they
+    // work for private and shared memory alike (pthread_once controls live in
+    // static storage of the game, which is rarely mapped MAP_SHARED).
+    constexpr int futex_wait_op = 0;
+    constexpr int futex_wake_op = 1;
+
+    void futex_wait(std::atomic_int32_t *address, int32_t expected) {
+        syscall(SYS_futex, (int *)address, futex_wait_op, expected, nullptr, nullptr, 0);
+    }
+
+    void futex_wake(std::atomic_int32_t *address) {
+        // Wake every waiter: the number of threads waiting for the same
+        // pthread_once control is not known here, waking only one of them
+        // would leave the others blocked forever.
+        syscall(SYS_futex, (int *)address, futex_wake_op, INT_MAX, nullptr, nullptr, 0);
+    }
+}
+#endif
 
 thread_local bionic::pthread_cleanup_holder bionic::cleanup;
 
@@ -502,15 +529,32 @@ int shim::pthread_once(pthread_once_t *control, void (*routine)()) {
        std::memory_order_release, std::memory_order_acquire)) {
         routine();
         atomic_store_explicit(acontrol, 2, std::memory_order_release);
+#ifdef __linux__
+        // Wake the threads that are waiting for the initializer.
+        futex_wake(acontrol);
+#endif
         return 0;
     }
     if(c == 2) {
         return 0;
     }
+#ifdef __linux__
+    // Wait for the initializer instead of spinning on the CPU.  The kernel
+    // compares the value atomically, so a wakeup that happens between the
+    // load and the syscall is not lost.
+    while (true) {
+        int32_t cur = atomic_load_explicit(acontrol, std::memory_order_acquire);
+        if (cur != 1) {
+            return 0;
+        }
+        futex_wait(acontrol, 1);
+    }
+#else
     while(atomic_load_explicit(acontrol, std::memory_order_acquire) == 1) {
         std::this_thread::yield();
     }
     return 0;
+#endif
 }
 
 // ---------------------------------------------------------------------------
