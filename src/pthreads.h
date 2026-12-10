@@ -8,6 +8,19 @@
 #include "argrewrite.h"
 #include "common.h"
 
+// The macOS SDK declares the sigset helpers as function-like macros that
+// operate on the host sigset_t, while this file implements them as shims over
+// the bionic representation (T1.7a). On Linux/glibc they are plain functions.
+// Drop the macros here so the declarations below parse and the real libSystem
+// functions can be called for the host-side set conversion.
+#ifdef __APPLE__
+#undef sigemptyset
+#undef sigfillset
+#undef sigaddset
+#undef sigdelset
+#undef sigismember
+#endif
+
 namespace shim {
 
     namespace bionic {
