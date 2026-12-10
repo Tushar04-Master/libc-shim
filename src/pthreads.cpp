@@ -656,6 +656,19 @@ namespace shim {
 
         static_assert(sizeof(unsigned long) == 4 || sizeof(unsigned long) == 8);
         static_assert(sigset_size == 128, "bionic's sigset_t is expected to be 128 bytes");
+
+        // Android only defines signals 1..64 (SIGRTMAX == 64), and the game's
+        // sigset_t is not always the full 128-byte bionic layout: MC 1.21.114.1
+        // aborts inside google_breakpad right after building its crash signal
+        // set when a 128-byte memset is used.  Signals 1..64 fit into the first
+        // word on LP64 and the first two words on ILP32, so only that prefix of
+        // the set is ever written - never the bytes past the used signals.
+        constexpr size_t sigset_max_signal = 64;
+        constexpr size_t sigset_used_words =
+                (sigset_max_signal + sigset_word_bits - 1) / sigset_word_bits;
+        constexpr size_t sigset_used_size = sigset_used_words * sizeof(unsigned long);
+
+        static_assert(sigset_used_size <= sigset_size);
     }
 
     namespace detail {
@@ -752,7 +765,7 @@ namespace shim {
         static void host_sigset_to_bionic(const ::sigset_t &host_set, void *bionic_set) {
             if (bionic_set == nullptr)
                 return;
-            memset(bionic_set, 0, bionic::sigset_size);
+            memset(bionic_set, 0, bionic::sigset_used_size);
             unsigned long *words = (unsigned long *)bionic_set;
             for (int signo = 1; signo <= 64; signo++) {
                 int host_signo = host_signal_number(signo);
@@ -800,19 +813,19 @@ int shim::sigprocmask(int how, const void *set, void *oldset) {
 int shim::sigemptyset(void *set) {
     if (set == nullptr)
         return EINVAL;
-    memset(set, 0, bionic::sigset_size);
+    memset(set, 0, bionic::sigset_used_size);
     return 0;
 }
 
 int shim::sigfillset(void *set) {
     if (set == nullptr)
         return EINVAL;
-    memset(set, 0xff, bionic::sigset_size);
+    memset(set, 0xff, bionic::sigset_used_size);
     return 0;
 }
 
 int shim::sigaddset(void *set, int signo) {
-    if (set == nullptr || signo < 1 || signo > (int)bionic::sigset_bits)
+    if (set == nullptr || signo < 1 || signo > (int)bionic::sigset_max_signal)
         return EINVAL;
     unsigned long *words = (unsigned long *)set;
     words[(signo - 1) / bionic::sigset_word_bits] |=
@@ -821,7 +834,7 @@ int shim::sigaddset(void *set, int signo) {
 }
 
 int shim::sigdelset(void *set, int signo) {
-    if (set == nullptr || signo < 1 || signo > (int)bionic::sigset_bits)
+    if (set == nullptr || signo < 1 || signo > (int)bionic::sigset_max_signal)
         return EINVAL;
     unsigned long *words = (unsigned long *)set;
     words[(signo - 1) / bionic::sigset_word_bits] &=
@@ -830,7 +843,7 @@ int shim::sigdelset(void *set, int signo) {
 }
 
 int shim::sigismember(const void *set, int signo) {
-    if (set == nullptr || signo < 1 || signo > (int)bionic::sigset_bits)
+    if (set == nullptr || signo < 1 || signo > (int)bionic::sigset_max_signal)
         return -1;
     const unsigned long *words = (const unsigned long *)set;
     const unsigned long bit = 1ul << ((signo - 1) % bionic::sigset_word_bits);
