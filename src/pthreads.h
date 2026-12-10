@@ -25,10 +25,50 @@ namespace shim {
         };
 
         static_assert(alignof(pthread_mutex_t) == 4);
+#if defined(__LP64__)
+        static_assert(sizeof(pthread_mutex_t) == 40, "unexpected size of the bionic pthread_mutex_t");
+#endif
 
         constexpr size_t mutex_init_value = 0;
         constexpr size_t recursive_mutex_init_value = 0x4000;
         constexpr size_t errorcheck_mutex_init_value = 0x8000;
+
+        // T1.5a: store the host mutex directly inside the bionic struct.
+        //
+        // Linux' host mutex is 40 bytes on LP64, exactly the size of bionic's
+        // pthread_mutex_t, so it fits into the struct and does not need a
+        // heap allocated payload with a pointer indirection on every
+        // lock/unlock.  The host mutex has a stricter alignment (8) than the
+        // bionic struct (4), so only mutexes that happen to be aligned
+        // suitably are stored in place - the others keep using the payload.
+#if defined(__linux__) && defined(__LP64__)
+        static_assert(sizeof(::pthread_mutex_t) <= sizeof(pthread_mutex_t),
+                "the host pthread_mutex_t does not fit into the bionic struct");
+        constexpr bool mutex_inplace_capable = sizeof(::pthread_mutex_t) <= sizeof(pthread_mutex_t);
+#else
+        constexpr bool mutex_inplace_capable = false;
+#endif
+
+        // bionic encodes the kind of a statically initialized mutex in the
+        // upper bits of the first word of the struct:
+        //   0x0000 - normal, 0x4000 - recursive, 0x8000 - errorcheck
+        // The host uses that very same word as the futex lock word of the
+        // mutex (0 - unlocked, 1 - locked, 2 - locked and contended), so the
+        // kind bits are never set by the host and can be used to detect a
+        // static initializer that still has to be converted.
+        constexpr int32_t mutex_kind_mask = 0xC000;
+        constexpr int32_t mutex_recursive_kind = 0x4000;
+        constexpr int32_t mutex_errorcheck_kind = 0x8000;
+        // Marker for "another thread is converting this mutex right now".
+        constexpr int32_t mutex_converting_kind = 0xC000;
+
+        inline std::atomic<int32_t> *mutex_kind_word(pthread_mutex_t *mutex) {
+            return reinterpret_cast<std::atomic<int32_t> *>(&mutex->data[0]);
+        }
+
+        inline bool mutex_inplace_aligned(pthread_mutex_t const *mutex) {
+            return ((uintptr_t)mutex % alignof(::pthread_mutex_t)) == 0;
+        }
 
         template<class T> atomic_uintptr_t *get_payload_pointer(T *p) {
 #if defined(__LP64__)
@@ -59,6 +99,9 @@ namespace shim {
         }
 
         ::pthread_mutex_t * mutex_static_initializer(int32_t init_value, bionic::atomic_uintptr_t *p, uintptr_t payload);
+        // T1.5a: converts a bionic static initializer (the mutex kind is
+        // encoded in the first word) into a host mutex stored in place.
+        ::pthread_mutex_t * mutex_convert_static_initializer(pthread_mutex_t *mutex, int32_t kind);
 
         struct pthread_cond_t {
 #if defined(__LP64__)
@@ -89,6 +132,22 @@ namespace shim {
         ::pthread_rwlock_t * rwlock_static_initializer(bionic::atomic_uintptr_t *p, uintptr_t payload);
         template <>
         inline auto to_host<pthread_mutex_t>(pthread_mutex_t const *o) {
+            if constexpr (mutex_inplace_capable) {
+                if (mutex_inplace_aligned(o)) {
+                    // The host mutex lives inside the bionic struct, the first
+                    // word tells whether it still carries bionic's static
+                    // initializer encoding.
+                    auto *kind_word = mutex_kind_word(const_cast<pthread_mutex_t *>(o));
+                    int32_t kind = kind_word->load(std::memory_order_acquire);
+                    if ((kind & mutex_kind_mask) == 0) [[likely]] {
+                        // Either an already initialized host mutex or bionic's
+                        // PTHREAD_MUTEX_INITIALIZER - an all zero struct, which
+                        // is a valid normal host mutex as well.
+                        return (::pthread_mutex_t *)o;
+                    }
+                    return mutex_convert_static_initializer(const_cast<pthread_mutex_t *>(o), kind);
+                }
+            }
             atomic_uintptr_t *payload_ptr = get_payload_pointer(const_cast<pthread_mutex_t *>(o));
             uintptr_t payload = atomic_load_explicit(payload_ptr, std::memory_order_relaxed);
             if(is_mutex_initialized(payload)) [[likely]] {
@@ -274,6 +333,20 @@ namespace shim {
     void pthread_cleanup_pop_impl(bionic::pthread_cleanup_t *c, int execute);
 
     int pthread_once(pthread_once_t *control, void (*routine)());
+
+    // Signal mask handling (T1.7a).
+    //
+    // The game uses bionic's sigset_t (1024 bits, signal N in bit N-1) while the
+    // host uses a different representation, so the set is converted explicitly.
+    // Only the mask of the calling thread is touched - signal dispositions stay
+    // the no-op stubs of common.cpp (see libc-shim issue #9).
+    int pthread_sigmask(int how, const void *set, void *oldset);
+    int sigprocmask(int how, const void *set, void *oldset);
+    int sigemptyset(void *set);
+    int sigfillset(void *set);
+    int sigaddset(void *set, int signo);
+    int sigdelset(void *set, int signo);
+    int sigismember(const void *set, int signo);
 
     pid_t pthread_gettid_np(pthread_t thread);
 

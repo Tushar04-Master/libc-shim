@@ -132,7 +132,8 @@ int shim::open(const char *pathname, bionic::file_status_flags flags, ...) {
         va_end(ap);
     }
 
-    int ret = ::open(iorewrite0(pathname).data(), hflags, mode);
+    auto rewritten = iorewrite0(pathname);
+    int ret = ::open(rewritten.c_str(), hflags, mode);
     bionic::update_errno();
     return ret;
 }
@@ -148,7 +149,8 @@ int shim::openat(int dirfd, const char *pathname, bionic::file_status_flags flag
         va_end(ap);
     }
 
-    int ret = ::openat(dirfd, iorewrite0(pathname).data(), hflags, mode);
+    auto rewritten = iorewrite0(pathname);
+    int ret = ::openat(dirfd, rewritten.c_str(), hflags, mode);
     bionic::update_errno();
     return ret;
 }
@@ -162,7 +164,8 @@ int shim::open_2(const char *pathname, bionic::file_status_flags flags) {
 
 int shim::open_3(const char *pathname, bionic::file_status_flags flags, int mode) {
     int hflags = bionic::to_host_file_status_flags(flags);
-    int ret = ::open(iorewrite0(pathname).data(), hflags, mode);
+    auto rewritten = iorewrite0(pathname);
+    int ret = ::open(rewritten.c_str(), hflags, mode);
     bionic::update_errno();
     return ret;
 }

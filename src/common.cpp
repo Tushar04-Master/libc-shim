@@ -518,7 +518,8 @@ long shim::fakesyscall(long sysno, ...) {
 }
 
 int shim::unlinkat(int dirfd, const char *pathname, int flags) {
-    int ret = ::unlinkat(dirfd, iorewrite0(pathname).data(), flags);
+    auto rewritten = iorewrite0(pathname);
+    int ret = ::unlinkat(dirfd, rewritten.c_str(), flags);
     bionic::update_errno();
     return ret;
 }

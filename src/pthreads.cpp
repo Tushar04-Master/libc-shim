@@ -1,5 +1,6 @@
 #include <atomic>
 #include <cerrno>
+#include <cstring>
 #include <stdexcept>
 #include <thread>
 #include <limits.h>
@@ -13,6 +14,11 @@
 #endif
 
 #ifdef __linux__
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
+#ifdef __linux__
 // glibc introduced pthread_gettid_np in 2.42
 #if defined(__GLIBC__) && !(__GLIBC__ < 2 || __GLIBC__ == 2 && __GLIBC_MINOR__ < 42)
 #define HAS_PTHERAD_GETTID_NP 1
@@ -20,6 +26,28 @@
 #endif
 
 using namespace shim;
+
+#ifdef __linux__
+namespace {
+    // Minimal futex wrappers - the kernel headers are not needed for the two
+    // operations used here.  The shared variants are used on purpose, they
+    // work for private and shared memory alike (pthread_once controls live in
+    // static storage of the game, which is rarely mapped MAP_SHARED).
+    constexpr int futex_wait_op = 0;
+    constexpr int futex_wake_op = 1;
+
+    void futex_wait(std::atomic_int32_t *address, int32_t expected) {
+        syscall(SYS_futex, (int *)address, futex_wait_op, expected, nullptr, nullptr, 0);
+    }
+
+    void futex_wake(std::atomic_int32_t *address) {
+        // Wake every waiter: the number of threads waiting for the same
+        // pthread_once control is not known here, waking only one of them
+        // would leave the others blocked forever.
+        syscall(SYS_futex, (int *)address, futex_wake_op, INT_MAX, nullptr, nullptr, 0);
+    }
+}
+#endif
 
 thread_local bionic::pthread_cleanup_holder bionic::cleanup;
 
@@ -60,6 +88,52 @@ bionic::pthread_cleanup_holder::~pthread_cleanup_holder() {
         handle_runtime_error("Failed to init mutex by other thread");
     }
     return (::pthread_mutex_t*)payload;
+}
+
+// T1.5a: convert a bionic static initializer into a host mutex that is
+// stored inside the bionic struct.
+//
+// The kind of a statically initialized mutex is encoded in the upper bits of
+// the first word of the bionic struct (0x4000 - recursive, 0x8000 -
+// errorcheck).  The host uses that word as the futex lock word of the mutex,
+// so the encoding has to be replaced by a real host mutex before the mutex
+// can be used.  The conversion happens exactly once, concurrent users of the
+// same mutex are synchronized through the first word itself.
+::pthread_mutex_t *shim::bionic::mutex_convert_static_initializer(shim::bionic::pthread_mutex_t *mutex, int32_t kind) {
+    auto *kind_word = mutex_kind_word(mutex);
+    int32_t expected = kind;
+    if (!kind_word->compare_exchange_strong(expected, mutex_converting_kind,
+            std::memory_order_acq_rel, std::memory_order_acquire)) {
+        // Somebody else is converting the mutex (or is done already), wait
+        // for the conversion to finish.
+        while (kind_word->load(std::memory_order_acquire) == mutex_converting_kind) {
+            std::this_thread::yield();
+        }
+        return (::pthread_mutex_t *)mutex;
+    }
+
+    // The conversion is ours.  Build a matching host mutex in a temporary and
+    // copy it over - that way the layout of the host mutex stays private.
+    ::pthread_mutex_t tmp {};
+    ::pthread_mutexattr_t attr;
+    ::pthread_mutexattr_init(&attr);
+    int type = PTHREAD_MUTEX_NORMAL;
+    if (kind == bionic::mutex_recursive_kind)
+        type = PTHREAD_MUTEX_RECURSIVE;
+    else if (kind == bionic::mutex_errorcheck_kind)
+        type = PTHREAD_MUTEX_ERRORCHECK;
+    ::pthread_mutexattr_settype(&attr, type);
+    int ret = ::pthread_mutex_init(&tmp, &attr);
+    ::pthread_mutexattr_destroy(&attr);
+    if (ret != 0)
+        handle_runtime_error("Failed to init mutex");
+
+    // The first word is the conversion marker, it is released last so that
+    // other threads only see the mutex once it is fully initialized.
+    memcpy((char *)mutex + sizeof(int32_t), (const char *)&tmp + sizeof(int32_t),
+            sizeof(::pthread_mutex_t) - sizeof(int32_t));
+    kind_word->store(0, std::memory_order_release);
+    return (::pthread_mutex_t *)mutex;
 }
 
 ::pthread_cond_t *shim::bionic::cond_static_initializer(shim::bionic::atomic_uintptr_t *p, uintptr_t payload) {
@@ -306,6 +380,23 @@ int shim::pthread_setname_np(pthread_t thread, const char* name) {
 
 int shim::pthread_mutex_init(pthread_mutex_t *mutex, const pthread_mutexattr_t *attr) {
     host_mutexattr hattr (attr);
+    if constexpr (bionic::mutex_inplace_capable) {
+        if (bionic::mutex_inplace_aligned(mutex)) {
+            // T1.5a: the host mutex lives inside the bionic struct, no heap
+            // allocation and no indirection needed.
+            ::pthread_mutex_t *host_mutex = (::pthread_mutex_t *)mutex;
+            // Start from a clean slate, the struct may still hold a static
+            // initializer or the leftovers of a previous mutex.
+            memset(host_mutex, 0, sizeof(::pthread_mutex_t));
+            int ret = ::pthread_mutex_init(host_mutex, &hattr.attr);
+            if (ret != 0) {
+                return bionic::translate_errno_from_host(ret);
+            }
+            // The host wrote its lock word, publish it for the other threads.
+            bionic::mutex_kind_word(mutex)->store(0, std::memory_order_release);
+            return bionic::translate_errno_from_host(0);
+        }
+    }
     ::pthread_mutex_t *mutex_ptr = (::pthread_mutex_t *)malloc(sizeof(::pthread_mutex_t));
 
     int ret = ::pthread_mutex_init(mutex_ptr, &hattr.attr);
@@ -320,6 +411,15 @@ int shim::pthread_mutex_init(pthread_mutex_t *mutex, const pthread_mutexattr_t *
 }
 
 int shim::pthread_mutex_destroy(pthread_mutex_t *wrapper) {
+    if constexpr (bionic::mutex_inplace_capable) {
+        if (bionic::mutex_inplace_aligned(wrapper)) {
+            // A static initializer has to be converted before the mutex is
+            // destroyed, otherwise the host would see a bogus lock word.
+            ::pthread_mutex_t *host_mutex = bionic::to_host(wrapper);
+            int ret = ::pthread_mutex_destroy(host_mutex);
+            return bionic::translate_errno_from_host(ret);
+        }
+    }
     auto p = bionic::get_payload_pointer(wrapper);
     uintptr_t v = atomic_load(p);
     if (!bionic::is_mutex_initialized(v))
@@ -502,15 +602,239 @@ int shim::pthread_once(pthread_once_t *control, void (*routine)()) {
        std::memory_order_release, std::memory_order_acquire)) {
         routine();
         atomic_store_explicit(acontrol, 2, std::memory_order_release);
+#ifdef __linux__
+        // Wake the threads that are waiting for the initializer.
+        futex_wake(acontrol);
+#endif
         return 0;
     }
     if(c == 2) {
         return 0;
     }
+#ifdef __linux__
+    // Wait for the initializer instead of spinning on the CPU.  The kernel
+    // compares the value atomically, so a wakeup that happens between the
+    // load and the syscall is not lost.
+    while (true) {
+        int32_t cur = atomic_load_explicit(acontrol, std::memory_order_acquire);
+        if (cur != 1) {
+            return 0;
+        }
+        futex_wait(acontrol, 1);
+    }
+#else
     while(atomic_load_explicit(acontrol, std::memory_order_acquire) == 1) {
         std::this_thread::yield();
     }
     return 0;
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Signal mask support (T1.7a)
+//
+// The game talks to bionic: its sigset_t holds 1024 bits in unsigned long
+// words, signal N lives in bit (N - 1) and the signal numbers are the ones
+// from asm-generic/signal.h (the same ones Linux uses).  The host's sigset_t
+// has a different size (Darwin: 16 bytes / 32 signals) and Darwin also uses
+// different signal numbers, so the set is converted explicitly - casting the
+// bionic set to the host type would corrupt it.
+//
+// This only changes the signal *mask* of the calling thread.  Signal
+// dispositions (signal/sigaction) stay the deliberate no-op stubs of
+// common.cpp, so the stack corruption tracked by
+// https://github.com/minecraft-linux/libc-shim/issues/9 can not be
+// reintroduced through this path.
+// ---------------------------------------------------------------------------
+
+namespace shim {
+    namespace bionic {
+        constexpr size_t sigset_bits = 1024;
+        constexpr size_t sigset_word_bits = sizeof(unsigned long) * 8;
+        constexpr size_t sigset_words = sigset_bits / sigset_word_bits;
+        constexpr size_t sigset_size = sigset_words * sizeof(unsigned long);
+
+        static_assert(sizeof(unsigned long) == 4 || sizeof(unsigned long) == 8);
+        static_assert(sigset_size == 128, "bionic's sigset_t is expected to be 128 bytes");
+    }
+
+    namespace detail {
+
+        // Maps a bionic signal number to the host's signal number, 0 if the
+        // host has no equivalent.  The bionic numbers are the generic Linux
+        // ones, the host macros give the right value on every platform.
+        static int host_signal_number(int bionic_signo) {
+            switch (bionic_signo) {
+                case 1: return SIGHUP;
+                case 2: return SIGINT;
+                case 3: return SIGQUIT;
+                case 4: return SIGILL;
+                case 5: return SIGTRAP;
+                case 6: return SIGABRT;
+                case 7: return SIGBUS;
+                case 8: return SIGFPE;
+                case 9: return SIGKILL;
+                case 10: return SIGUSR1;
+                case 11: return SIGSEGV;
+                case 12: return SIGUSR2;
+                case 13: return SIGPIPE;
+                case 14: return SIGALRM;
+                case 15: return SIGTERM;
+#ifdef SIGSTKFLT
+                case 16: return SIGSTKFLT;
+#endif
+                case 17: return SIGCHLD;
+                case 18: return SIGCONT;
+                case 19: return SIGSTOP;
+                case 20: return SIGTSTP;
+                case 21: return SIGTTIN;
+                case 22: return SIGTTOU;
+                case 23: return SIGURG;
+                case 24: return SIGXCPU;
+                case 25: return SIGXFSZ;
+                case 26: return SIGVTALRM;
+                case 27: return SIGPROF;
+                case 28: return SIGWINCH;
+#ifdef SIGIO
+                case 29: return SIGIO;
+#endif
+#ifdef SIGPWR
+                case 30: return SIGPWR;
+#endif
+#ifdef SIGSYS
+                case 31: return SIGSYS;
+#endif
+                default:
+                    if (bionic_signo >= 32 && bionic_signo <= 64) {
+                        // The realtime signals are numbered from SIGRTMIN, which
+                        // is 32 on bionic but may be shifted on the host.
+#ifdef SIGRTMIN
+                        return SIGRTMIN + (bionic_signo - 32);
+#else
+                        return 0;
+#endif
+                    }
+                    return 0;
+            }
+        }
+
+        // Synchronous fault signals must never be blocked: doing so turns a
+        // crash into a hang.  They are dropped while converting, which also
+        // keeps an uninitialized set from the game from doing damage.
+        static bool is_blockable_signal(int host_signo) {
+            return host_signo != SIGILL && host_signo != SIGTRAP &&
+                   host_signo != SIGABRT && host_signo != SIGBUS &&
+                   host_signo != SIGFPE && host_signo != SIGSEGV
+#ifdef SIGSYS
+                   && host_signo != SIGSYS
+#endif
+                   ;
+        }
+
+        // bionic sigset -> host sigset
+        static void bionic_sigset_to_host(const void *bionic_set, ::sigset_t &host_set) {
+            ::sigemptyset(&host_set);
+            if (bionic_set == nullptr)
+                return;
+            const unsigned long *words = (const unsigned long *)bionic_set;
+            for (int signo = 1; signo <= 64; signo++) {
+                const unsigned long bit = 1ul << ((signo - 1) % bionic::sigset_word_bits);
+                if ((words[(signo - 1) / bionic::sigset_word_bits] & bit) == 0)
+                    continue;
+                int host_signo = host_signal_number(signo);
+                if (host_signo == 0 || !is_blockable_signal(host_signo))
+                    continue;
+                ::sigaddset(&host_set, host_signo);
+            }
+        }
+
+        // host sigset -> bionic sigset
+        static void host_sigset_to_bionic(const ::sigset_t &host_set, void *bionic_set) {
+            if (bionic_set == nullptr)
+                return;
+            memset(bionic_set, 0, bionic::sigset_size);
+            unsigned long *words = (unsigned long *)bionic_set;
+            for (int signo = 1; signo <= 64; signo++) {
+                int host_signo = host_signal_number(signo);
+                if (host_signo == 0)
+                    continue;
+                if (::sigismember(&host_set, host_signo) != 1)
+                    continue;
+                words[(signo - 1) / bionic::sigset_word_bits] |=
+                        1ul << ((signo - 1) % bionic::sigset_word_bits);
+            }
+        }
+
+    }
+}
+
+int shim::pthread_sigmask(int how, const void *set, void *oldset) {
+    if (how != SIG_BLOCK && how != SIG_UNBLOCK && how != SIG_SETMASK)
+        return EINVAL;
+
+    ::sigset_t host_set;
+    if (set == nullptr) {
+        // POSIX: a null set leaves the mask unchanged.
+        int ret = ::pthread_sigmask(SIG_BLOCK, nullptr, &host_set);
+        if (ret != 0)
+            return bionic::translate_errno_from_host(ret);
+    } else {
+        detail::bionic_sigset_to_host(set, host_set);
+    }
+
+    ::sigset_t host_oldset;
+    int ret = ::pthread_sigmask(how, &host_set, &host_oldset);
+    if (ret != 0)
+        return bionic::translate_errno_from_host(ret);
+
+    detail::host_sigset_to_bionic(host_oldset, oldset);
+    return 0;
+}
+
+int shim::sigprocmask(int how, const void *set, void *oldset) {
+    // glibc implements sigprocmask on top of pthread_sigmask, the conversion
+    // is identical.
+    return shim::pthread_sigmask(how, set, oldset);
+}
+
+int shim::sigemptyset(void *set) {
+    if (set == nullptr)
+        return EINVAL;
+    memset(set, 0, bionic::sigset_size);
+    return 0;
+}
+
+int shim::sigfillset(void *set) {
+    if (set == nullptr)
+        return EINVAL;
+    memset(set, 0xff, bionic::sigset_size);
+    return 0;
+}
+
+int shim::sigaddset(void *set, int signo) {
+    if (set == nullptr || signo < 1 || signo > (int)bionic::sigset_bits)
+        return EINVAL;
+    unsigned long *words = (unsigned long *)set;
+    words[(signo - 1) / bionic::sigset_word_bits] |=
+            1ul << ((signo - 1) % bionic::sigset_word_bits);
+    return 0;
+}
+
+int shim::sigdelset(void *set, int signo) {
+    if (set == nullptr || signo < 1 || signo > (int)bionic::sigset_bits)
+        return EINVAL;
+    unsigned long *words = (unsigned long *)set;
+    words[(signo - 1) / bionic::sigset_word_bits] &=
+            ~(1ul << ((signo - 1) % bionic::sigset_word_bits));
+    return 0;
+}
+
+int shim::sigismember(const void *set, int signo) {
+    if (set == nullptr || signo < 1 || signo > (int)bionic::sigset_bits)
+        return -1;
+    const unsigned long *words = (const unsigned long *)set;
+    const unsigned long bit = 1ul << ((signo - 1) % bionic::sigset_word_bits);
+    return (words[(signo - 1) / bionic::sigset_word_bits] & bit) ? 1 : 0;
 }
 
 pid_t shim::pthread_gettid_np(pthread_t thread) {
@@ -596,6 +920,21 @@ void shim::add_pthread_shimmed_symbols(std::vector<shimmed_symbol> &list) {
         {"__pthread_cleanup_pop", pthread_cleanup_pop_impl},
 
         {"pthread_once", pthread_once},
-        {"pthread_gettid_np", pthread_gettid_np}
+        {"pthread_gettid_np", pthread_gettid_np},
+
+        // Signal mask handling.  These are registered here (and not in
+        // add_signal_shimmed_symbols) because the signal symbol table is
+        // filled first and the libc symbol table is a map that keeps the last
+        // registration - see MinecraftUtils::getLibCSymbols.  That way the
+        // no-op stubs of common.cpp are replaced without touching that file:
+        // the stubs leave the game's sigset_t uninitialized, which would turn
+        // pthread_sigmask into a no-op with a garbage mask.
+        {"pthread_sigmask", pthread_sigmask},
+        {"sigprocmask", sigprocmask},
+        {"sigemptyset", sigemptyset},
+        {"sigfillset", sigfillset},
+        {"sigaddset", sigaddset},
+        {"sigdelset", sigdelset},
+        {"sigismember", sigismember}
     });
 }
