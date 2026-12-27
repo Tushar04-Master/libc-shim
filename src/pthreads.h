@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <pthread.h>
 #include <libc_shim.h>
@@ -247,6 +248,16 @@ namespace shim {
         };
 
         extern thread_local pthread_cleanup_holder cleanup;
+
+        // T1.5b: statistics of the macOS sync payload slab pool (mutex/cond
+        // and rwlock classes). Zero on every other platform, where the
+        // payloads are plain malloc/free. Used by bench/tests only.
+        struct slab_pool_stats {
+            size_t chunks;       // 64 KiB chunks malloc'd so far
+            size_t outstanding;  // slots handed out and not returned yet
+        };
+        slab_pool_stats mutex_pool_stats();
+        slab_pool_stats rwlock_pool_stats();
 
     }
 
