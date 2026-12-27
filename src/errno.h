@@ -43,6 +43,12 @@ namespace shim {
 
     namespace detail {
 
+        // CONTRACT (T1.4a follow-up): only register functions wrapped with
+        // WithErrnoUpdate/errno_update_helper that are plain C functions which
+        // cannot throw. The T1.4a hot-path rewrite removed the try/catch and
+        // the RAII errno restoration on purpose - an exception escaping a
+        // wrapped call would now propagate straight into Android code that
+        // has no idea about C++ unwinding through its frames.
         template <typename T>
         struct errno_update_helper;
         template <typename Ret, typename ...Args>
