@@ -11,6 +11,9 @@
 
 namespace shim {
 
+    // The allocator_hooks type and set_allocator_hooks live in the public
+    // <libc_shim.h> (T1.1b) - the launcher installs them from there.
+
     namespace bionic {
 
         enum class clock_type : uint32_t {

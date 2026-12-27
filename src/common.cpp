@@ -99,6 +99,56 @@
 
 using namespace shim;
 
+// ---------------------------------------------------------------------------
+// T1.1b: the game's allocator symbols go through shim::g_allocator_hooks.
+// The default is the host allocator - byte-for-byte the old behaviour - and
+// the launcher (USE_SNMALLOC builds) replaces it with snmalloc's entry
+// points at startup. See the comment on allocator_hooks in common.h.
+// ---------------------------------------------------------------------------
+
+namespace {
+    void *default_memalign(size_t alignment, size_t size) {
+        void *ret;
+        if (::posix_memalign(&ret, alignment, size) != 0)
+            return nullptr;
+        return ret;
+    }
+
+    void *tramp_malloc(size_t size) { return g_allocator_hooks.malloc(size); }
+    void tramp_free(void *ptr) { g_allocator_hooks.free(ptr); }
+    void *tramp_calloc(size_t nmemb, size_t size) { return g_allocator_hooks.calloc(nmemb, size); }
+    void *tramp_realloc(void *ptr, size_t size) { return g_allocator_hooks.realloc(ptr, size); }
+    void *tramp_valloc(size_t size) { return g_allocator_hooks.valloc(size); }
+    void *tramp_memalign(size_t alignment, size_t size) { return g_allocator_hooks.memalign(alignment, size); }
+    int tramp_posix_memalign(void **memptr, size_t alignment, size_t size) {
+        return g_allocator_hooks.posix_memalign(memptr, alignment, size);
+    }
+    void *tramp_operator_new(size_t size) { return g_allocator_hooks.operator_new(size); }
+    void tramp_operator_delete(void *ptr) { g_allocator_hooks.operator_delete(ptr); }
+    size_t tramp_malloc_usable_size(const void *ptr) { return g_allocator_hooks.malloc_usable_size(ptr); }
+}
+
+shim::allocator_hooks shim::g_allocator_hooks = {
+    ::malloc,
+    ::free,
+    ::calloc,
+    ::realloc,
+    ::valloc,
+    &default_memalign,
+    ::posix_memalign,
+    (void *(*)(size_t))::operator new,
+    (void (*)(void *))::operator delete,
+#ifdef __APPLE__
+    (size_t (*)(const void *))::malloc_size,
+#else
+    (size_t (*)(const void *))::malloc_usable_size,
+#endif
+};
+
+void shim::set_allocator_hooks(allocator_hooks const &hooks) {
+    g_allocator_hooks = hooks;
+}
+
 void shim::handle_runtime_error(const char *fmt, ...) {
     char buf[255];
     va_list l;
@@ -718,22 +768,21 @@ void shim::add_stdlib_shimmed_symbols(std::vector<shim::shimmed_symbol> &list) {
 }
 
 void shim::add_malloc_shimmed_symbols(std::vector<shim::shimmed_symbol> &list) {
+    // T1.1b: every entry goes through g_allocator_hooks - the default hooks
+    // are the host allocator (the old behaviour), USE_SNMALLOC builds install
+    // snmalloc so the game's allocations are served by it.
     list.insert(list.end(), {
-        {"malloc", ::malloc},
-#ifdef __APPLE__
-        {"malloc_usable_size", ::malloc_size},
-#else
-        {"malloc_usable_size", ::malloc_usable_size},
-#endif
+        {"malloc", &tramp_malloc},
+        {"malloc_usable_size", &tramp_malloc_usable_size},
         {"mallinfo", mallinfo},
-        {"free", ::free},
-        {"calloc", ::calloc},
-        {"realloc", ::realloc},
-        {"valloc", ::valloc},
-        {"memalign", memalign},
-        {"posix_memalign", ::posix_memalign},
-        {"_Znwj", (void *(*)(size_t)) ::operator new},
-        {"_ZdlPv", (void (*)(void *)) ::operator delete},
+        {"free", &tramp_free},
+        {"calloc", &tramp_calloc},
+        {"realloc", &tramp_realloc},
+        {"valloc", &tramp_valloc},
+        {"memalign", &tramp_memalign},
+        {"posix_memalign", &tramp_posix_memalign},
+        {"_Znwj", (void *(*)(size_t)) &tramp_operator_new},
+        {"_ZdlPv", (void (*)(void *)) &tramp_operator_delete},
     });
 }
 
